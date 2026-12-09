@@ -1,0 +1,11 @@
+# Local configuration holds the mailbox password
+config.yaml
+.env
+
+# Build and test outputs
+/validator
+/netflix-household-autovalidator
+coverage.out
+
+# Secrets used by docker-compose.yml
+email_password.txt

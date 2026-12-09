@@ -16,4 +16,11 @@ func init() {
 	})
 	Log.SetOutput(os.Stdout)
 	Log.SetLevel(logrus.InfoLevel)
+	if value := os.Getenv("LOG_LEVEL"); value != "" {
+		if level, err := logrus.ParseLevel(value); err == nil {
+			Log.SetLevel(level)
+		} else {
+			Log.Warnf("Unknown LOG_LEVEL %q, using info", value)
+		}
+	}
 }

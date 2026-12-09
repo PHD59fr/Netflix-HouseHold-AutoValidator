@@ -7,29 +7,48 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"netflix-household-validator/internal/config"
 	"netflix-household-validator/internal/emailprocessor"
+	"netflix-household-validator/internal/health"
 	imapclient "netflix-household-validator/internal/imap"
 	"netflix-household-validator/internal/logging"
 	"netflix-household-validator/internal/models"
 	"netflix-household-validator/internal/netflix"
+	"netflix-household-validator/internal/notify"
 )
 
 var imapFailureCount atomic.Int32
 
 const (
-	failureSleepDuration = 30 * time.Minute
-	maxEmailsPerCycle    = 100
+	// Netflix links expire after 15 minutes, so never wait close to that.
+	maxBackoff = 5 * time.Minute
+	// A connection that lasted this long was healthy: its loss is a new problem.
+	stableConnection  = time.Minute
+	maxEmailsPerCycle = 100
+	// Number of cycles in which a failing confirmation is attempted.
+	maxEmailAttempts = 3
+	// Consecutive connection failures before an alert is sent.
+	alertAfterFailures = 5
 )
 
 func main() {
 	// The default path also matches the Docker image, where WORKDIR is "/".
 	configPath := flag.String("config", "config.yaml", "path to the YAML configuration file")
+	healthcheck := flag.Bool("healthcheck", false, "exit with an error if the running validator stopped watching the mailbox")
 	flag.Parse()
+
+	if *healthcheck {
+		if err := health.Check(health.DefaultPath(), time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, err := config.Load(*configPath)
 	if errors.Is(err, os.ErrNotExist) && *configPath == "config.yaml" {
@@ -47,7 +66,7 @@ func main() {
 	netflix.StartCleanup()
 
 	// Initialize Netflix service
-	browser := netflix.NewRodBrowser()
+	browser := netflix.NewRodBrowser(cfg.SuccessPhrases...)
 	netflixService := netflix.NewService(browser, cfg)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -57,8 +76,39 @@ func main() {
 	client := imapclient.NewStandardClient()
 	defer func() { _ = client.Close() }()
 
+	if cfg.DryRun {
+		logging.Log.Warn("Dry run: no link will be opened and no email marked as seen")
+	}
+	run(ctx, client, netflixService, cfg, health.DefaultPath())
+}
+
+// run watches the mailbox until ctx is cancelled, reconnecting as needed.
+func run(
+	ctx context.Context,
+	client imapclient.Client,
+	netflixService *netflix.Service,
+	cfg *models.Config,
+	heartbeat string,
+) {
+	beat := func() {
+		if err := health.Beat(heartbeat); err != nil {
+			logging.Log.WithError(err).Warn("Failed to write heartbeat")
+		}
+	}
+	// fail records a connection problem and alerts once per outage.
+	fail := func(err error) {
+		handleIMAPFailure(ctx, err)
+		if imapFailureCount.Load() == alertAfterFailures && ctx.Err() == nil {
+			notify.Send(cfg.AlertWebhook, "The mailbox has been unreachable for several attempts.")
+		}
+	}
+
 	connected := false
+	var connectedAt time.Time
 	processed := make(map[uint32]struct{})
+	// attempts survives reconnections for as long as the UIDs stay valid.
+	attempts := make(map[uint32]int)
+	var uidValidity uint32
 
 	for {
 		if ctx.Err() != nil {
@@ -68,16 +118,27 @@ func main() {
 
 		if !connected {
 			if err := connectAndAuthenticate(ctx, client, cfg); err != nil {
-				handleIMAPFailure(ctx, err)
+				fail(err)
 				continue
 			}
 			connected = true
+			connectedAt = time.Now()
+			if validity := client.UIDValidity(); validity != uidValidity {
+				uidValidity = validity
+				clear(attempts)
+			}
 			processed = make(map[uint32]struct{})
 		}
 
 		// Process all emails that arrived before or during connection setup.
 		// This also drains emails that arrived while the browser was busy.
-		more, err := fetchAndProcessEmails(ctx, client, netflixService, processed)
+		more, err := fetchAndProcessEmails(ctx, client, netflixService, cfg.TargetFrom, processed, attempts, func(firstFailure bool) {
+			beat()
+			// Alert at once: by the last attempt the link may have expired.
+			if firstFailure {
+				notify.Send(cfg.AlertWebhook, "A household confirmation failed: confirm it manually, retries may not succeed.")
+			}
+		})
 		if err != nil {
 			connected = false
 			_ = client.Close()
@@ -87,9 +148,11 @@ func main() {
 				return
 			}
 
-			handleIMAPFailure(ctx, err)
+			noteConnectionLost(connectedAt, time.Now())
+			fail(err)
 			continue
 		}
+		beat()
 		if more {
 			// Resume immediately with the same UID set so earlier ignored or
 			// failed messages cannot starve the rest of the mailbox.
@@ -108,7 +171,8 @@ func main() {
 				return
 			}
 
-			handleIMAPFailure(ctx, err)
+			noteConnectionLost(connectedAt, time.Now())
+			fail(err)
 			continue
 		}
 
@@ -119,7 +183,7 @@ func main() {
 }
 
 // connectAndAuthenticate establishes connection and authenticates with IMAP server
-func connectAndAuthenticate(ctx context.Context, client *imapclient.StandardClient, cfg *models.Config) error {
+func connectAndAuthenticate(ctx context.Context, client imapclient.Client, cfg *models.Config) error {
 	// Connect
 	if err := client.Connect(ctx, cfg.Email.Imap); err != nil {
 		return err
@@ -150,7 +214,10 @@ func fetchAndProcessEmails(
 	ctx context.Context,
 	client imapclient.Client,
 	netflixService *netflix.Service,
+	from string,
 	processed map[uint32]struct{},
+	attempts map[uint32]int,
+	progress func(firstFailure bool),
 ) (more bool, err error) {
 	startTime := time.Now()
 
@@ -167,17 +234,26 @@ func fetchAndProcessEmails(
 		}
 
 		// List unseen emails from last 15 minutes
-		uids, err := client.ListUnseenUIDs(emailprocessor.EmailValidityWindow)
+		uids, err := client.ListUnseenUIDs(emailprocessor.EmailValidityWindow, from)
 		if err != nil {
 			return false, fmt.Errorf("list unseen emails: %w", err)
 		}
 
 		batch := make([]uint32, 0, len(uids))
 		for _, uid := range uids {
-			if _, alreadyProcessed := processed[uid]; !alreadyProcessed {
+			if _, alreadyProcessed := processed[uid]; !alreadyProcessed && attempts[uid] < maxEmailAttempts {
 				batch = append(batch, uid)
 			}
 		}
+		// Forget messages that left the search results.
+		for uid := range attempts {
+			if !slices.Contains(uids, uid) {
+				delete(attempts, uid)
+			}
+		}
+		// Newest first: the most recent link is the one still valid.
+		slices.Sort(batch)
+		slices.Reverse(batch)
 
 		if len(batch) == 0 {
 			break
@@ -207,21 +283,30 @@ func fetchAndProcessEmails(
 
 			processed[uid] = struct{}{}
 
-			handled, ignored, err := processor.ProcessEmail(ctx, uid)
-			if err != nil {
-				if errors.Is(err, context.Canceled) {
-					return false, err
-				}
-
-				logging.Log.Errorf("Error processing email UID %d: %v", uid, err)
-				stats.Failed++
-				continue
+			outcome, err := processor.ProcessEmail(ctx, uid)
+			if errors.Is(err, context.Canceled) {
+				return false, err
 			}
 
+			// Remember what must not be downloaded or opened again.
 			switch {
-			case handled:
+			case outcome == netflix.OutcomeRetry && err == nil:
+				attempts[uid]++
+			case outcome != netflix.OutcomeRetry:
+				attempts[uid] = maxEmailAttempts
+			}
+
+			progress(outcome == netflix.OutcomeRetry && err == nil && attempts[uid] == 1)
+
+			switch {
+			case err != nil:
+				logging.Log.Errorf("Error processing email UID %d: %v", uid, err)
+				stats.Failed++
+			case outcome == netflix.OutcomeHandled:
 				stats.Processed++
-			case ignored:
+			case outcome == netflix.OutcomeRetry:
+				stats.Failed++
+			default:
 				stats.Ignored++
 			}
 		}
@@ -248,6 +333,20 @@ func fetchAndProcessEmails(
 	return more, nil
 }
 
+// noteConnectionLost forgets past failures when the lost connection was stable.
+func noteConnectionLost(connectedAt, now time.Time) {
+	if now.Sub(connectedAt) >= stableConnection {
+		imapFailureCount.Store(0)
+	}
+}
+
+func backoffFor(failures int32) time.Duration {
+	if failures < 5 {
+		return 10 * time.Second
+	}
+	return maxBackoff
+}
+
 // handleIMAPFailure increments the failure count and implements an exponential backoff strategy.
 // First failure reconnects immediately; subsequent failures use exponential backoff.
 // The wait is interrupted when ctx is cancelled so SIGTERM does not hang for up
@@ -261,27 +360,16 @@ func handleIMAPFailure(ctx context.Context, err error) {
 		return
 	}
 
-	var backoff time.Duration
-	if failures < 5 {
-		backoff = 10 * time.Second
-	} else {
-		base := 5 * time.Minute
-		maxSteps := int32(10)
-
-		n := failures - 5
-		if n > maxSteps {
-			n = maxSteps
-		}
-
-		backoff = base * time.Duration(1<<n)
-		if backoff > failureSleepDuration {
-			backoff = failureSleepDuration
-		}
-	}
+	backoff := backoffFor(failures)
 
 	logging.Log.Warnf("IMAP failed %d times, waiting %s before next attempt", failures, backoff)
 
-	timer := time.NewTimer(backoff)
+	sleep(ctx, backoff)
+}
+
+// sleep waits for d or until ctx is cancelled. Tests replace it.
+var sleep = func(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 
 	select {

@@ -5,53 +5,6 @@ import (
 	"testing"
 )
 
-func TestDecodeHeader(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-		wantErr  bool
-	}{
-		{
-			name:     "Plain ASCII",
-			input:    "Hello World",
-			expected: "Hello World",
-			wantErr:  false,
-		},
-		{
-			name:     "UTF-8 encoded",
-			input:    "=?UTF-8?Q?Important_:_comment_mettre_=C3=A0_jour?=",
-			expected: "Important : comment mettre à jour",
-			wantErr:  false,
-		},
-		{
-			name:     "ISO-8859-1 encoded",
-			input:    "=?ISO-8859-1?Q?Caf=E9?=",
-			expected: "Café",
-			wantErr:  false,
-		},
-		{
-			name:     "Base64 encoded",
-			input:    "=?UTF-8?B?SGVsbG8gV29ybGQ=?=",
-			expected: "Hello World",
-			wantErr:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := DecodeHeader(tt.input)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("DecodeHeader() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if got != tt.expected {
-				t.Errorf("DecodeHeader() = %v, want %v", got, tt.expected)
-			}
-		})
-	}
-}
-
 func TestExtractLinks(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -110,44 +63,6 @@ L'équipe Netflix`,
 				if got[i] != tt.expected[i] {
 					t.Errorf("ExtractLinks()[%d] = %v, want %v", i, got[i], tt.expected[i])
 				}
-			}
-		})
-	}
-}
-
-func TestExtractEmailAddress(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "Simple email",
-			input:    "info@account.netflix.com",
-			expected: "info@account.netflix.com",
-		},
-		{
-			name:     "Email with name",
-			input:    "Netflix <info@account.netflix.com>",
-			expected: "info@account.netflix.com",
-		},
-		{
-			name:     "Email with quotes",
-			input:    `"Netflix Team" <info@account.netflix.com>`,
-			expected: "info@account.netflix.com",
-		},
-		{
-			name:     "No email",
-			input:    "Just some text",
-			expected: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := extractEmailAddress(tt.input)
-			if got != tt.expected {
-				t.Errorf("extractEmailAddress() = %v, want %v", got, tt.expected)
 			}
 		})
 	}

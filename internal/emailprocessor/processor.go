@@ -2,6 +2,7 @@ package emailprocessor
 
 import (
 	"context"
+	"fmt"
 	"netflix-household-validator/internal/mailparse"
 	"time"
 
@@ -18,12 +19,10 @@ const EmailValidityWindow = 15 * time.Minute
 
 // ProcessingStats tracks email processing statistics for a cycle
 type ProcessingStats struct {
-	Total          int
-	Processed      int
-	Ignored        int
-	Failed         int
-	TooOld         int
-	NoMatchingLink int
+	Total     int
+	Processed int
+	Ignored   int
+	Failed    int
 }
 
 type Processor struct {
@@ -41,23 +40,22 @@ func NewProcessor(imapClient imapclient.Client, netflixService *netflix.Service)
 
 // ProcessEmail orchestrates the complete email processing workflow:
 // fetch → parse → validate age → handle → mark as seen
-// Returns a boolean indicating if the email was successfully handled and should update stats
-func (p *Processor) ProcessEmail(ctx context.Context, uid uint32) (handled bool, ignored bool, err error) {
+// An error with OutcomeRetry means the message could not be fetched.
+func (p *Processor) ProcessEmail(ctx context.Context, uid uint32) (netflix.Outcome, error) {
 	if err := ctx.Err(); err != nil {
-		return false, false, err
+		return netflix.OutcomeRetry, err
 	}
 
 	// Fetch message from IMAP
 	msg, err := p.imapClient.FetchMessage(uid)
 	if err != nil {
-		return false, false, err
+		return netflix.OutcomeRetry, err
 	}
 
-	// Parse email to normalized structure
+	// Parse email to normalized structure. A malformed message stays malformed.
 	email, err := mailparse.Parse(msg)
 	if err != nil {
-		logging.Log.WithField("trace_id", "unknown").Errorf("Error parsing email UID %d: %v", uid, err)
-		return false, false, err
+		return netflix.OutcomeIgnored, fmt.Errorf("parse email: %w", err)
 	}
 
 	locallog := logging.Log.WithField("trace_id", email.TraceID)
@@ -65,25 +63,25 @@ func (p *Processor) ProcessEmail(ctx context.Context, uid uint32) (handled bool,
 	// Validate email age (15 minutes window)
 	if !p.isEmailValid(email) {
 		locallog.Infof("Message UID %d is older than %v (date: %v), skipping", uid, EmailValidityWindow, email.InternalDate)
-		return false, false, nil
+		return netflix.OutcomeIgnored, nil
 	}
 
 	if err := ctx.Err(); err != nil {
-		return false, false, err
+		return netflix.OutcomeRetry, err
 	}
 
 	// Handle email with Netflix service (filters, browser automation)
-	handled = p.netflixService.HandleEmail(ctx, email)
+	outcome := p.netflixService.HandleEmail(ctx, email)
 
 	// Mark as seen only if successfully handled
-	if handled {
+	if outcome == netflix.OutcomeHandled {
 		if err := p.imapClient.MarkSeen(uid); err != nil {
 			locallog.Errorf("Error marking message UID %d as seen: %v", uid, err)
 		}
-		return true, false, nil
 	}
 
-	return false, true, nil
+	// A shutdown in the middle of the browser work is not a failed attempt.
+	return outcome, ctx.Err()
 }
 
 // isEmailValid checks if email is within the validity window (15 minutes)

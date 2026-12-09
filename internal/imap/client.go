@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/textproto"
 	"time"
 
 	"github.com/emersion/go-imap"
@@ -15,6 +16,7 @@ const (
 	defaultCommandTimeout = 30 * time.Second
 	logoutTimeout         = 5 * time.Second
 	idleStopTimeout       = 10 * time.Second
+	shutdownTimeout       = 2 * time.Second
 	idlePollInterval      = 5 * time.Minute
 	updatesBufferSize     = 64
 )
@@ -145,8 +147,19 @@ func (c *StandardClient) SelectMailbox(name string) error {
 	})
 }
 
+// UIDValidity returns the UIDVALIDITY of the selected mailbox, or 0.
+func (c *StandardClient) UIDValidity() uint32 {
+	if c.client == nil {
+		return 0
+	}
+	if mailbox := c.client.Mailbox(); mailbox != nil {
+		return mailbox.UidValidity
+	}
+	return 0
+}
+
 // ListUnseenUIDs retrieves the UIDs of unseen emails that have been received within the specified duration (e.g., last 15 minutes). It returns a slice of UIDs and an error if the search operation fails or if there is no active connection.
-func (c *StandardClient) ListUnseenUIDs(since time.Duration) ([]uint32, error) {
+func (c *StandardClient) ListUnseenUIDs(since time.Duration, from string) ([]uint32, error) {
 	if c.client == nil {
 		return nil, fmt.Errorf("not connected")
 	}
@@ -154,6 +167,10 @@ func (c *StandardClient) ListUnseenUIDs(since time.Duration) ([]uint32, error) {
 	criteria := imap.NewSearchCriteria()
 	criteria.WithoutFlags = []string{imap.SeenFlag}
 	criteria.Since = imapSearchSince(time.Now(), since)
+	if from != "" {
+		// Filter on the server so unrelated mail is never downloaded.
+		criteria.Header = textproto.MIMEHeader{"From": {from}}
+	}
 
 	var uids []uint32
 	err := c.withTimeout(c.commandTimeout(), func() error {
@@ -317,8 +334,14 @@ func (c *StandardClient) WaitForNewMail(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		// The connection may be half-open; do not wait forever for DONE.
-		_ = c.stopIdle(stop, idleDone)
+		// Shutting down: drop the connection instead of waiting for DONE, which
+		// could outlast the grace period of the container runtime.
+		close(stop)
+		_ = c.client.Terminate()
+		select {
+		case <-idleDone:
+		case <-time.After(shutdownTimeout):
+		}
 		return ctx.Err()
 	case <-c.mailboxChanged:
 		if err := c.stopIdle(stop, idleDone); err != nil {

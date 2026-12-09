@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -140,8 +142,14 @@ func TestConfirmationRequiresExplicitSuccess(t *testing.T) {
 }
 
 func TestConfirmationNavigation(t *testing.T) {
-	bin, err := exec.LookPath("chromium")
-	if err != nil {
+	var bin string
+	for _, name := range []string{"chromium", "chromium-browser", "google-chrome"} {
+		if path, err := exec.LookPath(name); err == nil {
+			bin = path
+			break
+		}
+	}
+	if bin == "" {
 		t.Skip("requires installed Chromium")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -149,6 +157,10 @@ func TestConfirmationNavigation(t *testing.T) {
 	l := launcher.New().Bin(bin).Context(ctx).NoSandbox(true)
 	control, err := l.Launch()
 	if err != nil {
+		// Sandboxed packages (snap) cannot be driven. CI must not skip silently.
+		if os.Getenv("CI") == "" {
+			t.Skipf("cannot drive %s: %v", bin, err)
+		}
 		t.Fatal(err)
 	}
 	defer l.Cleanup()
@@ -171,6 +183,13 @@ func TestConfirmationNavigation(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+
+	// The local test server stands in for Netflix.
+	original := trustedPageURL
+	trustedPageURL = func(raw string) bool {
+		return raw == "about:blank" || strings.HasPrefix(raw, server.URL)
+	}
+	defer func() { trustedPageURL = original }()
 	t.Run("covered button", func(t *testing.T) {
 		page := browser.MustPage()
 		defer page.MustClose()
@@ -179,6 +198,29 @@ func TestConfirmationNavigation(t *testing.T) {
 		got, err := racePageElements(page, 750*time.Millisecond, "local-test")
 		if got != outcomeUnknown || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("covered button: got %v, %v", got, err)
+		}
+	})
+
+	t.Run("already confirmed", func(t *testing.T) {
+		page := browser.MustPage()
+		defer page.MustClose()
+		page.MustEval("(html) => document.body.innerHTML = html", `<p data-uia="upl-success">Done</p>`)
+		got, err := racePageElements(page, time.Second, "local-test")
+		if got != outcomeConfirmed || err != nil {
+			t.Fatalf("already confirmed: got %v, %v", got, err)
+		}
+	})
+
+	t.Run("untrusted page is never clicked", func(t *testing.T) {
+		page := browser.MustPage()
+		defer page.MustClose()
+		page.MustEval("(html) => document.body.innerHTML = html", `<button data-uia="update-household-confirm-cta" onclick="window.clicked = true">Confirm</button>`)
+		allow := trustedPageURL
+		trustedPageURL = func(string) bool { return false }
+		defer func() { trustedPageURL = allow }()
+		got, _ := racePageElements(page, 750*time.Millisecond, "local-test")
+		if got != outcomeUnknown || page.MustEval("() => window.clicked === true").Bool() {
+			t.Fatalf("untrusted page: got %v", got)
 		}
 	})
 
@@ -213,5 +255,39 @@ func TestConfirmationNavigation(t *testing.T) {
 				t.Fatalf("got outcome %v, err %v; want %v", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestRemoveStaleProfiles(t *testing.T) {
+	root := t.TempDir()
+	stale := filepath.Join(root, "rod-netflix-stale")
+	fresh := filepath.Join(root, "rod-netflix-fresh")
+	for _, dir := range []string{stale, fresh} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * staleProfileAge)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	removeStaleProfiles(root, time.Now())
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale profile was kept: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("fresh profile was removed: %v", err)
+	}
+}
+
+func TestConfirmationExtraPhrases(t *testing.T) {
+	state := &pageState{BodyText: "Tu  Hogar con Netflix se actualizó"}
+	if isConfirmationSuccess(state, "") {
+		t.Error("an empty phrase must not match")
+	}
+	if !isConfirmationSuccess(state, "tu hogar con netflix se actualizó") {
+		t.Error("configured phrase did not match")
 	}
 }

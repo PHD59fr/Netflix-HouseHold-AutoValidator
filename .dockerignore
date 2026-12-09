@@ -1,0 +1,7 @@
+.git
+.github
+config.yaml
+config.yml
+.env*
+*.env
+email_password.txt

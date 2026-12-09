@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"netflix-household-validator/internal/logging"
@@ -28,15 +27,18 @@ const (
 	evaluationTimeout     = 5 * time.Second
 	confirmationTimeout   = 15 * time.Second
 	confirmButtonSelector = `[data-uia="update-household-confirm-cta"], [data-uia="set-primary-location-action"]`
+	// A profile older than this cannot belong to a running attempt.
+	staleProfileAge = 5 * attemptTimeout
 )
 
-var activeRodSessions atomic.Int32
+type RodBrowser struct {
+	successPhrases []string
+}
 
-type RodBrowser struct{}
-
-// NewRodBrowser creates a new instance of RodBrowser
-func NewRodBrowser() *RodBrowser {
-	return &RodBrowser{}
+// NewRodBrowser creates a new instance of RodBrowser. successPhrases are
+// confirmation texts accepted in addition to the built-in ones.
+func NewRodBrowser(successPhrases ...string) *RodBrowser {
+	return &RodBrowser{successPhrases: successPhrases}
 }
 
 // OpenUpdatePrimaryLocation attempts to open the provided link using Rod, handling login if necessary.
@@ -93,9 +95,6 @@ func (rb *RodBrowser) attemptOpenLink(
 	attempt int,
 	traceID string,
 ) (result models.BrowserResult, err error) {
-	activeRodSessions.Add(1)
-	defer activeRodSessions.Add(-1)
-
 	locallog := logging.Log.WithField("trace_id", traceID)
 
 	// Bound the whole attempt (launch, navigation, confirmation) so a stuck
@@ -143,6 +142,12 @@ func (rb *RodBrowser) attemptOpenLink(
 	defer cleanupLauncher(u)
 
 	browser := rod.New().Context(ctx)
+	if err := browser.ControlURL(launchURL).Connect(); err != nil {
+		locallog.WithError(err).Error("failed to connect to browser")
+		// Closing an unconnected browser panics: only stop the process.
+		u.Kill()
+		return models.ResultFailed, err
+	}
 	defer func() {
 		if closeErr := browser.Close(); closeErr != nil {
 			locallog.WithError(closeErr).Warn("failed to close browser")
@@ -151,10 +156,6 @@ func (rb *RodBrowser) attemptOpenLink(
 			u.Kill()
 		}
 	}()
-	if err := browser.ControlURL(launchURL).Connect(); err != nil {
-		locallog.WithError(err).Error("failed to connect to browser")
-		return models.ResultFailed, err
-	}
 
 	// Create an empty page first. Creating the target with the URL up front
 	// (browser.Page(URL)) requires the initial navigation to complete, which
@@ -188,7 +189,7 @@ func (rb *RodBrowser) attemptOpenLink(
 		}
 	}
 
-	outcome, err := racePageElements(page, 30*time.Second, traceID)
+	outcome, err := racePageElements(page, 30*time.Second, traceID, rb.successPhrases...)
 	if err != nil {
 		locallog.WithError(err).Warnf("Attempt %d: page race failed", attempt)
 		return models.ResultFailed, err
@@ -324,7 +325,7 @@ func clickConfirmButton(page *rod.Page) (bool, string) {
 // racePageElements waits for the confirm button, clicks it only when it is
 // visible and enabled, then waits for a real success signal before reporting
 // outcomeConfirmed. A click that does nothing is treated as a failure.
-func racePageElements(page *rod.Page, timeout time.Duration, traceID string) (pageOutcome, error) {
+func racePageElements(page *rod.Page, timeout time.Duration, traceID string, extraPhrases ...string) (pageOutcome, error) {
 	locallog := logging.Log.WithField("trace_id", traceID)
 	deadline := time.Now().Add(timeout)
 
@@ -359,7 +360,18 @@ func racePageElements(page *rod.Page, timeout time.Duration, traceID string) (pa
 			return outcomeLogin, nil
 		}
 
+		// Never act on, or trust, a page that is not served by Netflix.
+		if !trustedPageURL(state.URL) {
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+
 		if !awaitingConfirmation {
+			// An already confirmed household shows success without a button.
+			if !state.ConfirmExists && isConfirmationSuccess(state, extraPhrases...) {
+				return outcomeConfirmed, nil
+			}
+
 			if state.ConfirmExists && state.ConfirmVisible && state.ConfirmEnabled {
 				locallog.Infof(
 					"Netflix confirm button detected: visible=%t enabled=%t",
@@ -384,7 +396,7 @@ func racePageElements(page *rod.Page, timeout time.Duration, traceID string) (pa
 
 		// Only an explicit confirmation is enough to mark the email as seen.
 		// A redirect or a vanished button can also mean an application error.
-		if isConfirmationSuccess(state) {
+		if isConfirmationSuccess(state, extraPhrases...) {
 			return outcomeConfirmed, nil
 		}
 
@@ -392,19 +404,20 @@ func racePageElements(page *rod.Page, timeout time.Duration, traceID string) (pa
 	}
 }
 
-func isConfirmationSuccess(state *pageState) bool {
+func isConfirmationSuccess(state *pageState, extraPhrases ...string) bool {
 	if state.SuccessVisible {
 		return true
 	}
 
 	text := strings.ToLower(strings.Join(strings.Fields(state.BodyText), " "))
-	for _, phrase := range []string{
+	for _, phrase := range append([]string{
 		"your netflix household has been updated",
 		"netflix household updated",
 		"votre foyer netflix a été mis à jour",
 		"votre foyer netflix est à jour",
-	} {
-		if strings.Contains(text, phrase) {
+	}, extraPhrases...) {
+		phrase = strings.ToLower(strings.Join(strings.Fields(phrase), " "))
+		if phrase != "" && strings.Contains(text, phrase) {
 			return true
 		}
 	}
@@ -448,27 +461,31 @@ func StartCleanup() {
 		defer ticker.Stop()
 
 		for range ticker.C {
-			if activeRodSessions.Load() > 0 {
-				logging.Log.Info("Skipping /tmp cleanup: active Rod sessions detected")
-				continue
-			}
-
-			pattern := filepath.Join(os.TempDir(), "rod-netflix-*")
-			matches, err := filepath.Glob(pattern)
-			if err != nil {
-				logging.Log.WithError(err).Warn("Failed to glob temp directories")
-				continue
-			}
-
-			for _, dir := range matches {
-				if err := os.RemoveAll(dir); err != nil {
-					logging.Log.WithError(err).Warnf("Failed to remove temp dir: %s", dir)
-				} else {
-					logging.Log.Infof("Cleaned up temp dir: %s", dir)
-				}
-			}
+			removeStaleProfiles(os.TempDir(), time.Now())
 		}
 	}()
+}
+
+// removeStaleProfiles deletes the browser profiles left behind by old attempts.
+// The age check protects the profile of an attempt that is running.
+func removeStaleProfiles(root string, now time.Time) {
+	matches, err := filepath.Glob(filepath.Join(root, "rod-netflix-*"))
+	if err != nil {
+		logging.Log.WithError(err).Warn("Failed to glob temp directories")
+		return
+	}
+
+	for _, dir := range matches {
+		info, err := os.Stat(dir)
+		if err != nil || now.Sub(info.ModTime()) < staleProfileAge {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			logging.Log.WithError(err).Warnf("Failed to remove temp dir: %s", dir)
+		} else {
+			logging.Log.Infof("Cleaned up temp dir: %s", dir)
+		}
+	}
 }
 
 const redactedValue = "******"

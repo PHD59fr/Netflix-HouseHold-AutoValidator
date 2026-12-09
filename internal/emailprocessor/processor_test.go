@@ -65,5 +65,3 @@ func TestIsEmailValid(t *testing.T) {
 		})
 	}
 }
-
-
