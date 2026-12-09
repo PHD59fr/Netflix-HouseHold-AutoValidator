@@ -1,11 +1,17 @@
 package config
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"strconv"
+	"strings"
 
 	"netflix-household-validator/internal/models"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v3"
 )
 
 // Load reads the configuration from the specified YAML file and returns a Config struct
@@ -19,13 +25,27 @@ func Load(filepath string) (*models.Config, error) {
 			return nil, err
 		}
 
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
+		// Unknown keys are most likely typos: refuse them. An empty file is
+		// left to Validate.
+		decoder := yaml.NewDecoder(bytes.NewReader(data))
+		decoder.KnownFields(true)
+		if err := decoder.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
 	}
 
 	// Override with environment variables if set
 	overrideFromEnv(&cfg)
+	if value := os.Getenv("DRY_RUN"); value != "" {
+		dryRun, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid DRY_RUN %q: expected true or false", value)
+		}
+		cfg.DryRun = dryRun
+	}
+	if err := loadPasswordFile(&cfg); err != nil {
+		return nil, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -38,6 +58,10 @@ func Load(filepath string) (*models.Config, error) {
 func overrideFromEnv(cfg *models.Config) {
 	setString(&cfg.TargetFrom, "TARGET_FROM")
 	setString(&cfg.TargetSubject, "TARGET_SUBJECT")
+	setList(&cfg.TargetSubjects, "TARGET_SUBJECTS")
+	setList(&cfg.SuccessPhrases, "SUCCESS_PHRASES")
+	setString(&cfg.AlertWebhook, "ALERT_WEBHOOK")
+	setString(&cfg.AuthServID, "AUTH_SERV_ID")
 
 	setString(&cfg.Email.Imap, "EMAIL_IMAP")
 	setString(&cfg.Email.Login, "EMAIL_LOGIN")
@@ -49,5 +73,28 @@ func overrideFromEnv(cfg *models.Config) {
 func setString(field *string, envKey string) {
 	if v, ok := os.LookupEnv(envKey); ok && v != "" {
 		*field = v
+	}
+}
+
+// loadPasswordFile reads the password from EMAIL_PASSWORD_FILE (Docker secrets)
+// unless EMAIL_PASSWORD is set.
+func loadPasswordFile(cfg *models.Config) error {
+	path := os.Getenv("EMAIL_PASSWORD_FILE")
+	if path == "" || os.Getenv("EMAIL_PASSWORD") != "" {
+		return nil
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read EMAIL_PASSWORD_FILE: %w", err)
+	}
+	cfg.Email.Password = strings.TrimRight(string(data), "\r\n")
+	return nil
+}
+
+// setList reads a "|" separated list from the environment.
+func setList(field *[]string, envKey string) {
+	if v := os.Getenv(envKey); v != "" {
+		*field = strings.Split(v, "|")
 	}
 }

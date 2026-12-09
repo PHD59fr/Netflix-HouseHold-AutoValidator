@@ -131,3 +131,62 @@ targetFrom: "info@test.com"
 		t.Errorf("TargetSubject = %q, want environment value", cfg.TargetSubject)
 	}
 }
+
+func TestLoadRejectsUnknownKey(t *testing.T) {
+	_, err := Load(writeConfig(t, "targetFrm: x\n"))
+	if err == nil || !strings.Contains(err.Error(), "targetFrm") {
+		t.Fatalf("Load() error = %v, want it to name the unknown key", err)
+	}
+}
+
+func TestLoadPasswordFile(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EMAIL_PASSWORD", "")
+	t.Setenv("EMAIL_PASSWORD_FILE", secret)
+
+	cfg, err := Load(writeConfig(t, `email:
+  imap: "imap.test.com:993"
+  login: "test@example.com"
+  mailbox: "INBOX"
+targetFrom: "info@test.com"
+targetSubject: "Test Subject"
+`))
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if cfg.Email.Password != "from-file" {
+		t.Errorf("Password = %q", cfg.Email.Password)
+	}
+}
+
+func TestLoadOptionalSettings(t *testing.T) {
+	t.Setenv("EMAIL_IMAP", "imap.test.com:993")
+	t.Setenv("EMAIL_LOGIN", "test@example.com")
+	t.Setenv("EMAIL_PASSWORD", "testpass")
+	t.Setenv("EMAIL_MAILBOX", "INBOX")
+	t.Setenv("TARGET_FROM", "info@test.com")
+	t.Setenv("TARGET_SUBJECT", "")
+	t.Setenv("TARGET_SUBJECTS", "One|Two")
+	t.Setenv("DRY_RUN", "true")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if !cfg.DryRun || len(cfg.Subjects()) != 2 {
+		t.Errorf("unexpected config: %+v", cfg)
+	}
+
+	t.Setenv("ALERT_WEBHOOK", "ftp://secret-token")
+	if _, err := Load(""); err == nil || strings.Contains(err.Error(), "secret-token") {
+		t.Errorf("Load() error = %v, want a refusal that hides the URL", err)
+	}
+	t.Setenv("ALERT_WEBHOOK", "")
+	t.Setenv("DRY_RUN", "maybe")
+	if _, err := Load(""); err == nil {
+		t.Error("invalid DRY_RUN accepted")
+	}
+}

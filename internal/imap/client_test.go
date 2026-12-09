@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -145,7 +146,7 @@ func TestListUnseenUIDsUsesUidSearch(t *testing.T) {
 	}
 
 	before := time.Now()
-	uids, err := standardClient.ListUnseenUIDs(15 * time.Minute)
+	uids, err := standardClient.ListUnseenUIDs(15*time.Minute, "info@account.netflix.com")
 	after := time.Now()
 	if err != nil {
 		t.Fatalf("ListUnseenUIDs: %v", err)
@@ -159,6 +160,9 @@ func TestListUnseenUIDsUsesUidSearch(t *testing.T) {
 	}
 
 	command := <-commands
+	if !strings.Contains(command, "info@account.netflix.com") {
+		t.Errorf("SEARCH command %q does not filter on the sender", command)
+	}
 	wantBefore := imapSearchSince(before, 15*time.Minute).Format("2-Jan-2006")
 	wantAfter := imapSearchSince(after, 15*time.Minute).Format("2-Jan-2006")
 	if !strings.Contains(command, wantBefore) && !strings.Contains(command, wantAfter) {
@@ -344,5 +348,49 @@ func TestWaitForNewMailReturnsOnMailboxUpdate(t *testing.T) {
 	}
 	if err := <-serverDone; err != nil {
 		t.Fatalf("mock IMAP server: %v", err)
+	}
+}
+
+func TestWaitForNewMailShutdownDoesNotWaitForServer(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+
+	idling := make(chan struct{})
+	go func() {
+		_, _ = fmt.Fprint(serverConn, "* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
+		reader := bufio.NewReader(serverConn)
+		if _, err := reader.ReadString('\n'); err != nil {
+			return
+		}
+		_, _ = fmt.Fprint(serverConn, "+ idling\r\n")
+		close(idling)
+		// Never answer DONE, like a half-open connection.
+		for {
+			if _, err := reader.ReadString('\n'); err != nil {
+				return
+			}
+		}
+	}()
+
+	underlyingClient, err := imapclient.New(clientConn)
+	if err != nil {
+		t.Fatalf("create IMAP client: %v", err)
+	}
+	underlyingClient.SetState(imap.SelectedState, &imap.MailboxStatus{Name: "INBOX"})
+	standardClient := &StandardClient{client: underlyingClient, conn: clientConn, timeout: 5 * time.Second}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-idling
+		cancel()
+	}()
+
+	started := time.Now()
+	if err := standardClient.WaitForNewMail(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForNewMail = %v, want context.Canceled", err)
+	}
+	_ = standardClient.Close()
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("shutdown took %s", elapsed)
 	}
 }

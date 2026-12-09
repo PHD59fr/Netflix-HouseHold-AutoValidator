@@ -17,7 +17,11 @@ This application monitors an IMAP mailbox for Netflix emails containing househol
 - 🐳 Ready to run with Docker
 
 ## ⚙️ Configuration
-**Edit the `config.yaml` file at the root of the project with the following structure:**
+**Copy `config.example.yaml` to `config.yaml` (ignored by git, it holds your password) and fill it in:**
+
+```bash
+cp config.example.yaml config.yaml
+```
 
 ```yaml
 email:
@@ -28,7 +32,7 @@ email:
 targetFrom: "info@account.netflix.com"
 targetSubject: "Important : comment mettre à jour votre foyer Netflix"
 ```
-**Note:** Make sure to replace the values with your own information. All fields are validated at startup (required values and `imap` in `host:port` format), so the process fails fast instead of reconnecting with empty credentials. The application reads `config.yaml` by default when it exists. If it is absent, provide every value through environment variables. Use `-config /path/to/config.yaml` to load a different file. The example subject uses a non-breaking space (U+00A0) before the colon, exactly as Netflix sends it — copy it as-is or the filter will not match.
+**Note:** Make sure to replace the values with your own information. All fields are validated at startup (required values and `imap` in `host:port` format), so the process fails fast instead of reconnecting with empty credentials. The application reads `config.yaml` by default when it exists. If it is absent, provide every value through environment variables. Use `-config /path/to/config.yaml` to load a different file. Unknown keys are rejected. The subject must match exactly, except that non-breaking and repeated spaces count as one space. The sender is compared without case, on the address only (never the display name).
 
 ## 🚀 Usage
 
@@ -58,15 +62,34 @@ go test ./...
 | EMAIL_IMAP     | IMAP server      |
 | EMAIL_LOGIN    | Email login      |
 | EMAIL_PASSWORD | Email password   |
+| EMAIL_PASSWORD_FILE | File holding the password (Docker secrets), used when `EMAIL_PASSWORD` is unset |
 | EMAIL_MAILBOX  | Mailbox name     |
 | TARGET_FROM    | Expected sender  |
 | TARGET_SUBJECT | Expected subject |
+
+### Optional settings
+
+| YAML             | Variable        | Description |
+|------------------|-----------------|-------------|
+| `targetSubjects` | TARGET_SUBJECTS | Further accepted subjects (`\|` separated in the variable) |
+| `successPhrases` | SUCCESS_PHRASES | Confirmation texts of the Netflix page in other languages; French and English are built in |
+| `alertWebhook`   | ALERT_WEBHOOK   | URL receiving a plain text `POST` ([ntfy](https://ntfy.sh) compatible) on login request, DKIM or link refusal, failed confirmation (first failure) or unreachable mailbox |
+| `authServID`     | AUTH_SERV_ID    | Requires a `netflix.com` DKIM pass in `Authentication-Results`. Value: the first word of that header as written by **your** mail server (e.g. `mx.google.com`) |
+| `dryRun`         | DRY_RUN         | Logs what would be opened, without opening it or marking emails as seen |
+| —                | LOG_LEVEL       | `debug`, `info` (default), `warn`, `error` |
+
+Start with `DRY_RUN=true` and wait for (or trigger) a real Netflix email to check your filters.
+
+The image declares a healthcheck (`-healthcheck`): the container is unhealthy when the mailbox has not been watched for 15 minutes. Docker only reports this status: `restart: unless-stopped` does **not** restart an unhealthy container, so monitor it (`docker ps`, or your supervision tool). Pushing a `vX.Y.Z` git tag publishes the matching image tags. A [`docker-compose.yml`](docker-compose.yml) example is provided.
 
 ### 🐳 Docker
 
 ```bash
 # Pull image
 docker pull phd59fr/netflix-household-autovalidator
+
+# The container runs as an unprivileged user (UID 10001): a mounted file must
+# be readable by it.
 
 # Run with volume-mounted yaml config
 # The binary reads /config.yaml inside the container when it is mounted.
@@ -89,7 +112,7 @@ docker run \
 
 ```bash
 # Build binary
-go build -o validator ./cmd/main.go
+go build -o validator ./cmd
 
 # Run
 ./validator
@@ -109,7 +132,7 @@ go build -o validator ./cmd/main.go
 │   ├── mailparse/               # Email parsing & link extraction
 │   ├── models/                  # Domain models (Config, Email, BrowserResult)
 │   └── netflix/                 # Netflix service & browser automation
-├── config.yaml                  # Default YAML configuration (-config overrides the path)
+├── config.example.yaml          # Template for config.yaml (-config overrides the path)
 ├── Dockerfile                   # Container build
 ├── .github/workflows/           # CI/CD (Docker build & publish)
 ├── go.mod / go.sum              # Dependencies
@@ -130,15 +153,15 @@ go build -o validator ./cmd/main.go
 
 ## 🔧 How It Works
 
-1. **Monitoring**: Uses IMAP IDLE to subscribe for unseen emails from last 15 minutes, with a periodic safety poll so an email is not missed while the browser is busy
+1. **Monitoring**: Uses IMAP IDLE, with a periodic safety poll. Unseen emails from the expected sender are searched on the server; only those received in the last 15 minutes are processed, newest first
 2. **Filtering**: Checks email sender (`targetFrom`) and subject (`targetSubject`)
-3. **Parsing**: Extracts `update-primary-location` links from email body
+3. **Parsing**: Extracts the `update-primary-location` link from the text or HTML body. Only `https://www.netflix.com/account/update-primary-location` links (with or without `www` or a locale prefix) are opened
 4. **Automation**: Opens the validation link in a headless browser and completes the confirmation
    - Accepts cookie banners
    - Detects login requirement and aborts if authentication is needed
    - Clicks confirmation button
    - Detects expired links
-5. **Marking**: Marks email as read only if successfully handled
+5. **Marking**: Marks email as read only if successfully handled. A failing confirmation is attempted in at most 3 cycles
 6. **Cleanup**: Hourly cleanup of temporary browser directories
 
 ## 🧪 Testing
@@ -184,7 +207,7 @@ Structured JSON logs with trace IDs for correlation:
 - **[Go IMAP](https://github.com/emersion/go-imap)** - IMAP client for Go.
 - **[Rod](https://github.com/go-rod/rod)** - Browser automation tool.
 - **[Logrus](https://github.com/sirupsen/logrus)** - Logging library.
-- **[YAML.v2](https://gopkg.in/yaml.v2)** - YAML parsing library.
+- **[YAML v3](https://github.com/yaml/go-yaml)** - YAML parsing library.
 - **[go-message](https://github.com/emersion/go-message)** - Email parsing
 - **[uuid](https://github.com/google/uuid)** - UUID generation
 

@@ -1,0 +1,21 @@
+services:
+  netflix-validator:
+    image: phd59fr/netflix-household-autovalidator:latest
+    restart: unless-stopped
+    environment:
+      EMAIL_IMAP: imap.example.com:993
+      EMAIL_LOGIN: your-email@example.com
+      EMAIL_PASSWORD_FILE: /run/secrets/email_password
+      EMAIL_MAILBOX: INBOX
+      TARGET_FROM: info@account.netflix.com
+      TARGET_SUBJECT: "Important : comment mettre à jour votre foyer Netflix"
+      # Set to "true" to check the configuration without opening any link.
+      DRY_RUN: "false"
+      LOG_LEVEL: info
+    secrets:
+      - email_password
+
+secrets:
+  email_password:
+    # Must be readable by UID 10001 inside the container.
+    file: ./email_password.txt
